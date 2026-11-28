@@ -37,7 +37,6 @@ API Reference
 .. autofunction:: configure_once
 
 .. autofunction:: reset_defaults
-
 .. autofunction:: is_configured
 
 .. autofunction:: get_config
@@ -321,6 +320,18 @@ API Reference
 
 .. autoclass:: ProcessorFormatter
    :members: wrap_for_formatter, remove_processors_meta
+
+.. autofunction:: prepare_for_queue
+
+.. autoclass:: QueueHandler
+
+.. autoclass:: QueueListener
+
+.. autofunction:: queue_handler_factory
+
+.. autofunction:: queue_listener_factory
+
+.. autodata:: REDACTED
 
 
 `structlog.tracebacks` Module

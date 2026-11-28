@@ -15,6 +15,7 @@ import warnings
 
 from typing import Any, Callable, Iterable, Sequence, Type, cast
 
+from . import _snapshot
 from ._native import make_filtering_bound_logger
 from ._output import PrintLoggerFactory
 from .contextvars import merge_contextvars
@@ -67,6 +68,7 @@ class _Configuration:
         _BUILTIN_DEFAULT_LOGGER_FACTORY
     )
     cache_logger_on_first_use: bool = _BUILTIN_CACHE_LOGGER_ON_FIRST_USE
+    snapshot: bool = False
 
 
 _CONFIG = _Configuration()
@@ -102,6 +104,7 @@ def get_config() -> dict[str, Any]:
         "wrapper_class": _CONFIG.default_wrapper_class,
         "logger_factory": _CONFIG.logger_factory,
         "cache_logger_on_first_use": _CONFIG.cache_logger_on_first_use,
+        "snapshot": _CONFIG.snapshot,
     }
 
 
@@ -199,6 +202,7 @@ def configure(
     context_class: type[Context] | None = None,
     logger_factory: Callable[..., WrappedLogger] | None = None,
     cache_logger_on_first_use: bool | None = None,
+    snapshot: bool | None = None,
 ) -> None:
     """
     Configures the **global** defaults.
@@ -234,7 +238,26 @@ def configure(
             that assembles one when it's first used. If this option is set to
             `True`, this assembled logger is cached. See `performance`.
 
+        snapshot:
+            If `True`, the merged event dictionary is frozen --- that is,
+            deep-copied and validated --- before it enters the processor
+            chain.  Later mutation of the bound context, of the passed
+            keyword arguments, or of context variables can't change the log
+            entry anymore, and every output that is derived from it starts
+            from an independent copy.
+
+            This is the prerequisite for :ref:`output-redaction`: per-output
+            redaction happens on such a frozen snapshot.
+
+            Unsupported values and cycles raise a `ValueError` before any
+            output is produced.
+
+            Off by default to preserve the historical behavior.
+
+            .. versionadded:: 25.4.0
+
     .. versionadded:: 0.3.0 *cache_logger_on_first_use*
+    .. versionadded:: 25.4.0 *snapshot*
     """
     _CONFIG.is_configured = True
 
@@ -248,6 +271,9 @@ def configure(
         _CONFIG.logger_factory = logger_factory
     if cache_logger_on_first_use is not None:
         _CONFIG.cache_logger_on_first_use = cache_logger_on_first_use
+    if snapshot is not None:
+        _CONFIG.snapshot = snapshot
+        _snapshot.enable(snapshot)
 
 
 def configure_once(
@@ -256,6 +282,7 @@ def configure_once(
     context_class: type[Context] | None = None,
     logger_factory: Callable[..., WrappedLogger] | None = None,
     cache_logger_on_first_use: bool | None = None,
+    snapshot: bool | None = None,
 ) -> None:
     """
     Configures if structlog isn't configured yet.
@@ -273,6 +300,7 @@ def configure_once(
             context_class=context_class,
             logger_factory=logger_factory,
             cache_logger_on_first_use=cache_logger_on_first_use,
+            snapshot=snapshot,
         )
     else:
         warnings.warn(
@@ -292,6 +320,8 @@ def reset_defaults() -> None:
     _CONFIG.default_context_class = _BUILTIN_DEFAULT_CONTEXT_CLASS
     _CONFIG.logger_factory = _BUILTIN_DEFAULT_LOGGER_FACTORY
     _CONFIG.cache_logger_on_first_use = _BUILTIN_CACHE_LOGGER_ON_FIRST_USE
+    _CONFIG.snapshot = False
+    _snapshot.enable(False)
 
 
 class BoundLoggerLazyProxy:

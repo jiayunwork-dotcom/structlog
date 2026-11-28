@@ -72,3 +72,26 @@ def _cl():
 @pytest.fixture(autouse=True)
 def _reset_config():
     structlog.reset_defaults()
+
+
+@pytest.fixture(name="secret_data")
+def _secret_data():
+    """
+    A nested event payload with sensitive fields at several levels.
+
+    Contains a forbidden field at the top level, inside a nested dict, inside
+    a dict within a list, and inside a tuple.
+    """
+    return {
+        "user": "alice",
+        "password": "topsecret",
+        "profile": {
+            "email": "alice@example.com",
+            "token": "nested-token",
+        },
+        "accounts": [
+            {"provider": "stripe", "api_key": "sk_live_123"},
+            {"provider": "twilio", "api_key": "AC_456"},
+        ],
+        "credentials": ({"password": "tuple-secret"}, "public"),
+    }

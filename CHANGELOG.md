@@ -13,6 +13,25 @@ You can find our backwards-compatibility policy [here](https://github.com/hynek/
 <!-- changelog follows -->
 
 
+## [Unreleased](https://github.com/hynek/structlog/compare/25.3.0...HEAD)
+
+### Added
+
+- Optional snapshot mode: `structlog.configure(snapshot=True)` freezes the merged event dictionary before it enters the processor chain.
+  Later mutation of nested values, binding/unbinding of context, or clearing of context variables can no longer change an already emitted log entry.
+  Async methods freeze before they yield control.
+  Cyclic event data and values outside the supported model -- dictionaries with string keys, lists, tuples, and JSON scalars -- raise a `ValueError` before anything is emitted.
+  Off by default; existing configurations keep their behavior.
+
+- `structlog.stdlib.ProcessorFormatter` gained a `forbidden_fields` argument for per-output redaction of structured fields.
+  String keys are matched exactly at every nesting level and their whole value is replaced by `"[REDACTED]"`.
+  Every formatter works on an independent copy of the event, so multiple outputs can apply different policies to the same `logging.LogRecord` without affecting each other.
+
+- `structlog.stdlib.prepare_for_queue`, `structlog.stdlib.QueueHandler`, `structlog.stdlib.QueueListener`, and the `queue_handler_factory` / `queue_listener_factory` helpers keep structured event snapshots intact across `logging.handlers` queues and *pickle* round-trips so that per-output redaction still works for deferred output.
+
+- `structlog.stdlib.REDACTED` is the string used to replace redacted values.
+
+
 ## [25.3.0](https://github.com/hynek/structlog/compare/25.2.0...25.3.0) - 2025-04-25
 
 ### Fixed

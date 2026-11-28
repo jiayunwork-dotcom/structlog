@@ -15,6 +15,7 @@ import sys
 
 from typing import Any, Callable
 
+from . import _snapshot
 from ._base import BoundLoggerBase
 from ._log_levels import (
     CRITICAL,
@@ -52,18 +53,30 @@ async def aexception(
     """
     .. versionchanged:: 23.3.0
        Callsite parameters are now also collected under asyncio.
+    .. versionchanged:: 25.4.0
+       The event is frozen before control is yielded to the executor when
+       snapshot mode is on.
     """
     # Exception info has to be extracted this early, because it is no longer
     # available once control is passed to the executor.
     if kw.get("exc_info", True) is True:
         kw["exc_info"] = sys.exc_info()
 
+    if args:
+        event = event % args
+
+    # Freeze before yielding control to the executor so that later mutations
+    # and context changes can't affect this log entry.
+    frozen_kw = _snapshot.snapshot_event_dict_for_async(
+        self._context, event, kw
+    )
+
     scs_token = _ASYNC_CALLING_STACK.set(sys._getframe().f_back)  # type: ignore[arg-type]
     ctx = contextvars.copy_context()
     try:
         runner = await asyncio.get_running_loop().run_in_executor(
             None,
-            lambda: ctx.run(lambda: self.error(event, *args, **kw)),
+            lambda: ctx.run(lambda: self.error(event, **frozen_kw)),
         )
     finally:
         _ASYNC_CALLING_STACK.reset(scs_token)
@@ -149,9 +162,18 @@ def _make_filtering_bound_logger(min_level: int) -> type[FilteringBoundLogger]:
             """
             .. versionchanged:: 23.3.0
                Callsite parameters are now also collected under asyncio.
+            .. versionchanged:: 25.4.0
+               The event is frozen before control is yielded to the executor
+               when snapshot mode is on.
             """
             if args:
                 event = event % args
+
+            # Freeze before yielding control to the executor so that later
+            # mutations and context changes can't affect this log entry.
+            frozen_kw = _snapshot.snapshot_event_dict_for_async(
+                self._context, event, kw
+            )
 
             scs_token = _ASYNC_CALLING_STACK.set(sys._getframe().f_back)  # type: ignore[arg-type]
             ctx = contextvars.copy_context()
@@ -159,7 +181,7 @@ def _make_filtering_bound_logger(min_level: int) -> type[FilteringBoundLogger]:
                 await asyncio.get_running_loop().run_in_executor(
                     None,
                     lambda: ctx.run(
-                        lambda: self._proxy_to_logger(name, event, **kw)
+                        lambda: self._proxy_to_logger(name, event, **frozen_kw)
                     ),
                 )
             finally:
@@ -186,6 +208,9 @@ def _make_filtering_bound_logger(min_level: int) -> type[FilteringBoundLogger]:
         """
         .. versionchanged:: 23.3.0
            Callsite parameters are now also collected under asyncio.
+        .. versionchanged:: 25.4.0
+           The event is frozen before control is yielded to the executor when
+           snapshot mode is on.
         """
         if level < min_level:
             return None
@@ -193,13 +218,19 @@ def _make_filtering_bound_logger(min_level: int) -> type[FilteringBoundLogger]:
         if args:
             event = event % args
 
+        # Freeze before yielding control to the executor so that later
+        # mutations and context changes can't affect this log entry.
+        frozen_kw = _snapshot.snapshot_event_dict_for_async(
+            self._context, event, kw
+        )
+
         scs_token = _ASYNC_CALLING_STACK.set(sys._getframe().f_back)  # type: ignore[arg-type]
         ctx = contextvars.copy_context()
         try:
             runner = await asyncio.get_running_loop().run_in_executor(
                 None,
                 lambda: ctx.run(
-                    lambda: self._proxy_to_logger(name, event, **kw)
+                    lambda: self._proxy_to_logger(name, event, **frozen_kw)
                 ),
             )
         finally:

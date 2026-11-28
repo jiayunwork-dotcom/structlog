@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import logging.config
+import queue
 
 from typing import Any, Callable
 
@@ -358,3 +359,46 @@ fbl.info("Hello %s! The answer is %d.", "World", 42, x=1)
 level: int = fbl.get_effective_level()
 is_active: bool = fbl.is_enabled_for(logging.INFO)
 is_active = fbl.is_enabled_for(20)
+
+
+# Snapshot mode and per-output redaction.
+structlog.configure(
+    processors=[
+        structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+    ],
+    wrapper_class=structlog.stdlib.BoundLogger,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    snapshot=True,
+)
+
+redacting_formatter = structlog.stdlib.ProcessorFormatter(
+    processors=[
+        structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+        structlog.processors.JSONRenderer(),
+    ],
+    forbidden_fields={"password", "token"},
+)
+redacting_formatter = structlog.stdlib.ProcessorFormatter(
+    processors=[
+        structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+        structlog.processors.JSONRenderer(),
+    ],
+    forbidden_fields=None,
+)
+
+redaction_marker: str = structlog.stdlib.REDACTED
+
+
+def queue_adapters(q: queue.Queue[object]) -> None:
+    handler: logging.Handler = structlog.stdlib.queue_handler_factory(q)
+    listener: structlog.stdlib.QueueListener = (
+        structlog.stdlib.queue_listener_factory(q, handler)
+    )
+    listener.start()
+    listener.stop()
+
+    bare_handler = structlog.stdlib.QueueHandler(q)
+    prepared: logging.LogRecord = structlog.stdlib.prepare_for_queue(
+        logging.LogRecord("n", logging.INFO, "f", 1, {"event": "x"}, (), None)
+    )
+    bare_handler.enqueue(prepared)

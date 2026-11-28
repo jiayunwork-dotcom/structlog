@@ -15,6 +15,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from structlog.exceptions import DropEvent
 
+from . import _snapshot
 from .typing import BindableLogger, Context, Processor, WrappedLogger
 
 
@@ -164,13 +165,29 @@ class BoundLoggerBase:
         """
         # We're typing it as Any, because processors can return more than an
         # EventDict.
-        event_dict: Any = self._context.copy()
-        event_dict.update(**event_kw)
+        snapshot = _snapshot.pop_snapshot_marker(event_kw)
+        if snapshot is None and _snapshot.is_enabled():
+            snapshot = _snapshot.snapshot_event_dict(
+                self._context, event, event_kw
+            )
 
-        if event is not None:
-            event_dict["event"] = event
-        for proc in self._processors:
-            event_dict = proc(self._logger, method_name, event_dict)
+        if snapshot is not None:
+            event_dict: Any = snapshot.event_dict
+            _snapshot.push_frozen_contextvars(snapshot.contextvars)
+            try:
+                for proc in self._processors:
+                    event_dict = proc(self._logger, method_name, event_dict)
+            finally:
+                _snapshot.pop_frozen_contextvars()
+        else:
+            event_dict = self._context.copy()
+            event_dict.update(**event_kw)
+
+            if event is not None:
+                event_dict["event"] = event
+
+            for proc in self._processors:
+                event_dict = proc(self._logger, method_name, event_dict)
 
         if isinstance(event_dict, (str, bytes, bytearray)):
             return (event_dict,), {}

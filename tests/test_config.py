@@ -172,6 +172,54 @@ class TestConfigure:
 
         assert f is _CONFIG.logger_factory
 
+    def test_snapshot_default_off(self):
+        """
+        Snapshot mode is off by default and appears in get_config().
+        """
+        assert False is structlog.get_config()["snapshot"]
+
+    def test_snapshot_configurable(self):
+        """
+        The snapshot flag can be turned on and off and is reflected by
+        get_config().
+        """
+        configure(snapshot=True)
+
+        assert True is _CONFIG.snapshot
+        assert True is structlog.get_config()["snapshot"]
+
+        configure(snapshot=False)
+
+        assert False is _CONFIG.snapshot
+        assert False is structlog.get_config()["snapshot"]
+
+    def test_snapshot_reset(self):
+        """
+        reset_defaults turns snapshot mode off again.
+        """
+        configure(snapshot=True)
+        structlog.reset_defaults()
+
+        assert False is _CONFIG.snapshot
+        assert False is structlog.get_config()["snapshot"]
+
+    def test_snapshot_left_unchanged_when_omitted(self):
+        """
+        Passing `None` leaves the snapshot flag unchanged.
+        """
+        configure(snapshot=True)
+        configure(processors=[stub()])
+
+        assert True is _CONFIG.snapshot
+
+    def test_configure_once_forwards_snapshot(self):
+        """
+        configure_once forwards the snapshot flag.
+        """
+        configure_once(snapshot=True)
+
+        assert True is structlog.get_config()["snapshot"]
+
 
 class TestBoundLoggerLazyProxy:
     def test_repr(self):

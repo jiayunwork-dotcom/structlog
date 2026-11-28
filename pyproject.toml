@@ -164,6 +164,13 @@ ignore = [
     "TRY",     # tests have different rules around exceptions
 ]
 
+"demo_snapshot_redaction.py" = [
+    "S105",    # fake secrets are the point of the redaction demo
+    "S106",    # ditto
+    "S301",    # the demo deliberately shows a trusted pickle round-trip
+    "TID252",  # relative imports would be wrong in a standalone script
+]
+
 [tool.ruff.lint.isort]
 lines-between-types = 1
 lines-after-imports = 2

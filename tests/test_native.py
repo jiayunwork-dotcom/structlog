@@ -3,10 +3,13 @@
 # 2.0, and the MIT License.  See the LICENSE file in the root of this
 # repository for complete details.
 
+import asyncio
 import logging
 import pickle
 
 import pytest
+
+import structlog
 
 from structlog import make_filtering_bound_logger
 from structlog._log_levels import LEVEL_TO_NAME
@@ -340,3 +343,168 @@ class TestNativeFilteringLogger:
 
         assert bl.warning is not _nop
         assert bl.info is _nop
+
+
+class TestNativeSnapshot:
+    """
+    Native loggers freeze events on emission when snapshot mode is on.
+    """
+
+    def test_mutation_after_log_does_not_change_event(self, cl):
+        """
+        Mutating nested values after the call doesn't change the logged event.
+        """
+        structlog.configure(snapshot=True)
+        log = make_filtering_bound_logger(0)(cl, [], {})
+        nested = {"list": [1, 2], "dict": {"a": 1}}
+        log.info("ev", nested=nested)
+
+        nested["list"].append(3)
+        nested["dict"]["a"] = 2
+
+        assert {
+            "event": "ev",
+            "nested": {"list": [1, 2], "dict": {"a": 1}},
+        } == (cl.calls[0].kwargs)
+
+    def test_context_mutation_after_log(self):
+        """
+        Mutating the bound context after logging doesn't change the event.
+        """
+        seen = []
+
+        def capture(logger, name, event_dict):
+            seen.append(event_dict)
+
+            return event_dict
+
+        structlog.configure(
+            processors=[capture, structlog.processors.JSONRenderer()],
+            snapshot=True,
+        )
+        ctx = {"nested": {"a": 1}}
+        log = structlog.get_logger().bind(ctx=ctx)
+        log.info("ev")
+        ctx["nested"]["a"] = 99
+
+        assert {"nested": {"a": 1}} == seen[0]["ctx"]
+
+    def test_cycle_raises_before_output(self, cl):
+        """
+        Cyclic data raises a ValueError before any output is produced.
+        """
+        structlog.configure(snapshot=True)
+        log = make_filtering_bound_logger(0)(cl, [], {})
+        cyclic = {}
+        cyclic["self"] = cyclic
+
+        with pytest.raises(ValueError, match="[Cc]yclic"):
+            log.info("ev", cyclic=cyclic)
+
+        assert [] == cl.calls
+
+    @pytest.mark.parametrize(
+        ("value", "name"),
+        [
+            (object(), "object"),
+            ({"a": {1, 2}}, "set"),
+            (b"bytes", "bytes"),
+            ({"a": 1j}, "complex"),
+        ],
+    )
+    def test_unsupported_value_raises(self, cl, value, name):
+        """
+        Values outside the supported data model raise a ValueError.
+        """
+        structlog.configure(snapshot=True)
+        log = make_filtering_bound_logger(0)(cl, [], {})
+
+        with pytest.raises(ValueError, match="[Uu]nsupported"):
+            log.info("ev", value=value)
+
+        assert [] == cl.calls
+
+    def test_non_string_keys_raise(self, cl):
+        """
+        Dicts may only have string keys.
+        """
+        structlog.configure(snapshot=True)
+        log = make_filtering_bound_logger(0)(cl, [], {})
+
+        with pytest.raises(ValueError, match="string keys"):
+            log.info("ev", value={1: "a"})
+
+        assert [] == cl.calls
+
+    def test_shared_subobjects_allowed(self, cl):
+        """
+        The same object may appear multiple times in the tree (DAGs are fine,
+        cycles aren't).
+        """
+        structlog.configure(snapshot=True)
+        log = make_filtering_bound_logger(0)(cl, [], {})
+        shared = {"a": 1}
+        log.info("ev", x=shared, y=[shared, shared])
+
+        assert {"event": "ev", "x": {"a": 1}, "y": [{"a": 1}, {"a": 1}]} == (
+            cl.calls[0].kwargs
+        )
+
+    def test_off_by_default(self, cl):
+        """
+        Without snapshot mode, the event dict is shallow-copied as before.
+        """
+        log = make_filtering_bound_logger(0)(cl, [], {})
+        nested = {"a": 1}
+        log.info("ev", nested=nested)
+        nested["a"] = 2
+
+        # The historical behavior: nested values are shared by reference.
+        assert 2 == cl.calls[0].kwargs["nested"]["a"]
+
+    async def test_async_freezes_before_yield(self, cl):
+        """
+        Async methods freeze the event before yielding to the executor.
+        """
+        structlog.configure(snapshot=True)
+        bl = make_filtering_bound_logger(0)(cl, [], {})
+        nested = {"a": 1}
+
+        task = asyncio.ensure_future(bl.ainfo("ev", nested=nested))
+        await asyncio.sleep(0)
+        nested["a"] = 2
+        await task
+
+        assert {"event": "ev", "nested": {"a": 1}} == cl.calls[0].kwargs
+
+    async def test_async_cycle_raises_before_yield(self, cl):
+        """
+        Async methods raise before they schedule work.
+        """
+        structlog.configure(snapshot=True)
+        bl = make_filtering_bound_logger(0)(cl, [], {})
+        cyclic = {}
+        cyclic["self"] = cyclic
+
+        with pytest.raises(ValueError, match="[Cc]yclic"):
+            await bl.ainfo("ev", cyclic=cyclic)
+
+        assert [] == cl.calls
+
+    async def test_async_exception_frozen(self, cl):
+        """
+        ``aexception`` freezes the event, too.
+        """
+        structlog.configure(snapshot=True)
+        bl = make_filtering_bound_logger(0)(cl, [], {})
+        nested = {"a": 1}
+
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            task = asyncio.ensure_future(bl.aexception("ev", nested=nested))
+            await asyncio.sleep(0)
+            nested["a"] = 2
+            await task
+
+        assert {"a": 1} == cl.calls[0].kwargs["nested"]

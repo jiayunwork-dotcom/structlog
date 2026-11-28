@@ -302,3 +302,101 @@ class TestBoundContextvars:
         assert "wrapped" == wrapped.__name__
         assert "(arg1)" == str(inspect.signature(wrapped))
         assert "Wrapped documentation" == wrapped.__doc__
+
+
+class TestSnapshotContextvars:
+    """
+    Context variables are frozen together with the event in snapshot mode.
+
+    The merge precedence stays the same as without snapshotting, but the
+    *values* are those that were bound when the event was emitted.
+    """
+
+    @pytest.fixture(name="captured")
+    def _captured(self):
+        """
+        A processor that records every event dict that it sees.
+        """
+        seen = []
+
+        def capture(logger, name, event_dict):
+            seen.append(event_dict)
+
+            return event_dict
+
+        structlog.configure(
+            processors=[
+                merge_contextvars,
+                capture,
+                structlog.processors.JSONRenderer(),
+            ],
+            snapshot=True,
+        )
+
+        return seen
+
+    def test_frozen_at_emission(self, captured):
+        """
+        Re-binding context variables after emitting doesn't change the event.
+        """
+        bind_contextvars(a=1)
+        structlog.get_logger().info("ev")
+
+        bind_contextvars(a=2)
+
+        assert {"a": 1, "event": "ev"} == captured[0]
+
+    def test_clearing_after_emission(self, captured):
+        """
+        Clearing the context variables after emitting doesn't change the
+        event.
+        """
+        bind_contextvars(a={"nested": [1, 2]})
+        structlog.get_logger().info("ev")
+
+        clear_contextvars()
+
+        assert {"a": {"nested": [1, 2]}, "event": "ev"} == captured[0]
+
+    def test_value_is_a_copy(self, captured):
+        """
+        Nested context values are deep-copied, so mutating them afterwards
+        doesn't change the event.
+        """
+        payload = {"list": [1, 2]}
+        bind_contextvars(payload=payload)
+        structlog.get_logger().info("ev")
+
+        payload["list"].append(3)
+
+        assert {"payload": {"list": [1, 2]}, "event": "ev"} == captured[0]
+
+    def test_precedence_unchanged(self, captured):
+        """
+        The precedence is the same as without snapshotting: call fields beat
+        context variables.
+        """
+        bind_contextvars(a="ctx", b="ctx")
+        structlog.get_logger().bind(a="bound").info("ev", b="call")
+
+        assert {"a": "bound", "b": "call", "event": "ev"} == captured[0]
+
+    async def test_async_ainfo_freezes_before_yield(self, cl):
+        """
+        ``ainfo`` freezes the merged event before yielding to the executor, so
+        context variables rebound in the meantime don't leak in.
+        """
+        bind_contextvars(req={"id": 1})
+
+        bl = structlog.make_filtering_bound_logger(0)(
+            cl, [merge_contextvars], {}
+        )
+
+        task = asyncio.ensure_future(bl.ainfo("async"))
+        # Let the coroutine run up to its first await, then change context.
+        await asyncio.sleep(0)
+        bind_contextvars(req={"id": 2})
+        clear_contextvars()
+        await task
+
+        assert {"req": {"id": 1}, "event": "async"} == cl.calls[0].kwargs

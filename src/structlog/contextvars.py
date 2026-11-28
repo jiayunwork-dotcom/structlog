@@ -81,9 +81,24 @@ def merge_contextvars(
     Use this as your first processor in :func:`structlog.configure` to ensure
     context-local context is included in all log calls.
 
+    If the event dictionary was frozen on emission (see
+    :ref:`output-redaction`), the context variables are taken from that
+    snapshot instead of the current state of the context.  This keeps
+    concurrent and deferred log entries stable.
+
     .. versionadded:: 20.1.0
     .. versionchanged:: 21.1.0 See toplevel note.
+    .. versionchanged:: 25.4.0 Use frozen context variables in snapshot mode.
     """
+    from . import _snapshot
+
+    frozen = _snapshot.get_frozen_contextvars()
+    if frozen is not None:
+        for fk, fv in frozen.items():
+            event_dict.setdefault(fk, fv)
+
+        return event_dict
+
     ctx = contextvars.copy_context()
 
     for k in ctx:

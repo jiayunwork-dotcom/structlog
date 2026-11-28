@@ -571,3 +571,150 @@ Meaning: you can define a `format` for {class}`~structlog.stdlib.ProcessorFormat
 
 
 [*python-json-logger*]: https://github.com/madzak/python-json-logger
+
+(output-redaction)=
+
+## Per-Output Redaction with Snapshots
+
+Sometimes the same log entry has to serve several audiences with different
+clearance levels: internal troubleshooting keeps everything, an external log
+collector must not see credentials, and a third output may redact a different
+set of fields.
+Without care, one output's processors can mutate the event that the next output
+sees, or a field may be rendered to a string before its policy has been applied.
+
+*structlog* offers an optional **snapshot mode** that solves both problems.
+It is off by default; turn it on in {func}`structlog.configure`:
+
+```python
+import logging
+import structlog
+
+structlog.configure(
+    processors=[
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+    ],
+    wrapper_class=structlog.stdlib.BoundLogger,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    snapshot=True,
+)
+```
+
+When `snapshot=True`, the merged event dictionary is **frozen** before it enters
+the processor chain:
+
+- The bound context, the fields passed to the log call, `event`, and the
+  context variables are merged with the usual precedence into a deep copy.
+- Later mutation of nested objects, rebinding or clearing of context variables,
+  and `unbind()` / `new()` on the bound logger can no longer change the log
+  entry. This is what guarantees that deferred consumers see exactly what was
+  logged.
+- Async methods (`ainfo()`, `aexception()`, …) freeze **before** their first
+  `await`, so context changes while the coroutine is suspended don't leak in.
+- Supported data is: dictionaries with string keys, lists, tuples, and the JSON
+  scalars `None`, `bool`, `int`, `float`, and `str`. Shared sub-objects are
+  fine; **cycles** and any other value raise a {class}`ValueError` *before*
+  anything is emitted.
+- Event-keyed logging metadata (`exc_info`, `stack_info`, `_record`, …) is
+  passed through untouched, because it's produced by the logging framework, not
+  by you.
+
+### Redacting on a per-output basis
+
+Each {class}`~structlog.stdlib.ProcessorFormatter` can be given a set of
+`forbidden_fields`.
+Matching is **exact** and applies to string keys at every nesting level; the
+whole value of a matching key is replaced by the string `"[REDACTED]"`.
+Substrings inside string values are **not** searched.
+
+```python
+import logging
+
+internal = logging.StreamHandler()
+internal.setFormatter(
+    structlog.stdlib.ProcessorFormatter(
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+)
+
+external = logging.StreamHandler()
+external.setFormatter(
+    structlog.stdlib.ProcessorFormatter(
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(),
+        ],
+        forbidden_fields={"password", "token", "api_key"},
+    )
+)
+
+root = logging.getLogger()
+root.handlers = [internal, external]
+root.setLevel(logging.INFO)
+
+structlog.get_logger().info(
+    "login",
+    user={"name": "alice", "password": "hunter2"},
+    token="s3cr3t",
+)
+```
+
+The internal output receives `password` and `token` verbatim; the external one
+gets `"[REDACTED]"` for both, at any depth.
+Because each formatter works on its own deep copy:
+
+- the handlers' order doesn't matter,
+- a processor in one output can mutate nested values or raise without affecting
+  the other output, later log entries, or the caller's objects,
+- and later processors in a given output only ever see the redacted fields --
+  including the visible `_record.msg`, so a processor can't fish the original
+  value back out.
+
+### Queue-based, deferred output
+
+When the event has to cross a thread or process boundary -- for example with
+{mod}`logging.handlers` -- the standard `QueueHandler` renders `record.msg`
+into a string in its `prepare()` step.
+That destroys the structure and makes per-output redaction impossible.
+
+Use the adapters shipped by *structlog* instead; they keep the structured
+snapshot intact across the queue and a *pickle* round-trip:
+
+```python
+import logging
+import logging.handlers
+import queue
+
+import structlog
+
+log_queue: queue.Queue = queue.Queue()
+
+handler = structlog.stdlib.queue_handler_factory(log_queue)
+root = logging.getLogger()
+root.handlers = [handler]
+root.setLevel(logging.INFO)
+
+listener = structlog.stdlib.queue_listener_factory(
+    log_queue,
+    internal,
+    external,
+)
+listener.start()
+try:
+    structlog.get_logger().info("login", user={"password": "hunter2"})
+finally:
+    listener.stop()
+```
+
+The `QueueListener` subclass gives each handler its own detached copy of the
+record, so outputs stay isolated regardless of their order or of concurrent
+consumption.
+
+If you build your own `logging.handlers.QueueHandler`, pass
+{func}`structlog.stdlib.prepare_for_queue` as its `prepare` method instead of
+the default one.

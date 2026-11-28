@@ -15,9 +15,12 @@ import asyncio
 import contextvars
 import functools
 import logging
+import logging.handlers
 import sys
+import traceback
 import warnings
 
+from copy import copy
 from functools import partial
 from typing import Any, Callable, Collection, Dict, Iterable, Sequence, cast
 
@@ -28,10 +31,11 @@ else:
     from typing_extensions import Self
 
 
-from . import _config
+from . import _config, _snapshot
 from ._base import BoundLoggerBase
 from ._frames import _find_first_app_frame_and_name, _format_stack
 from ._log_levels import LEVEL_TO_NAME, NAME_TO_LEVEL, add_log_level
+from ._snapshot import REDACTED
 from .contextvars import _ASYNC_CALLING_STACK, merge_contextvars
 from .exceptions import DropEvent
 from .processors import StackInfoRenderer
@@ -46,16 +50,20 @@ from .typing import (
 
 
 __all__ = [
+    "REDACTED",
     "BoundLogger",
     "ExtraAdder",
     "LoggerFactory",
     "PositionalArgumentsFormatter",
     "ProcessorFormatter",
+    "QueueHandler",
+    "QueueListener",
     "add_log_level",
     "add_log_level_number",
     "add_logger_name",
     "filter_by_level",
     "get_logger",
+    "prepare_for_queue",
     "recreate_defaults",
     "render_to_log_args_and_kwargs",
     "render_to_log_kwargs",
@@ -410,14 +418,31 @@ class BoundLogger(BoundLoggerBase):
     ) -> None:
         """
         Merge contextvars and log using the sync logger in a thread pool.
+
+        When snapshot mode is on, the merged event dictionary is frozen here,
+        before the coroutine yields control to the executor.
         """
         scs_token = _ASYNC_CALLING_STACK.set(sys._getframe().f_back.f_back)  # type: ignore[union-attr, arg-type, unused-ignore]
         ctx = contextvars.copy_context()
 
+        if _snapshot.is_enabled():
+            event_kw = dict(kw)
+            if args:
+                # This mirrors `_proxy_to_logger` which would otherwise add
+                # them.  They have to be part of the snapshot.
+                event_kw["positional_args"] = args
+            frozen_kw = _snapshot.snapshot_event_dict_for_async(
+                self._context, event, event_kw
+            )
+
+            call: Callable[[], Any] = lambda: meth(event, **frozen_kw)  # noqa: E731
+        else:
+            call = lambda: meth(event, *args, **kw)  # noqa: E731
+
         try:
             await asyncio.get_running_loop().run_in_executor(
                 None,
-                lambda: ctx.run(lambda: meth(event, *args, **kw)),
+                lambda: ctx.run(call),
             )
         finally:
             _ASYNC_CALLING_STACK.reset(scs_token)
@@ -624,14 +649,29 @@ class AsyncBoundLogger:
     ) -> None:
         """
         Merge contextvars and log using the sync logger in a thread pool.
+
+        When snapshot mode is on, the merged event dictionary is frozen here,
+        before the coroutine yields control to the executor.
         """
         scs_token = _ASYNC_CALLING_STACK.set(sys._getframe().f_back.f_back)  # type: ignore[union-attr, arg-type, unused-ignore]
         ctx = contextvars.copy_context()
 
+        if _snapshot.is_enabled():
+            event_kw = dict(kw)
+            if args:
+                event_kw["positional_args"] = args
+            frozen_kw = _snapshot.snapshot_event_dict_for_async(
+                self.sync_bl._context, event, event_kw
+            )
+
+            call: Callable[[], Any] = lambda: meth(event, **frozen_kw)  # noqa: E731
+        else:
+            call = lambda: meth(event, *args, **kw)  # noqa: E731
+
         try:
             await asyncio.get_running_loop().run_in_executor(
                 self._executor,
-                lambda: ctx.run(lambda: meth(event, *args, **kw)),
+                lambda: ctx.run(call),
             )
         finally:
             _ASYNC_CALLING_STACK.reset(scs_token)
@@ -1033,6 +1073,19 @@ class ProcessorFormatter(logging.Formatter):
             If True, use ``record.getMessage`` to get a fully rendered log
             message, otherwise use ``str(record.msg)``. (default: True)
 
+        forbidden_fields:
+            An optional collection of field names that must be redacted in
+            this formatter's output.  Matching is exact and applies to string
+            keys at any nesting level; the whole value is replaced by
+            ``"[REDACTED]"``.
+
+            Every `ProcessorFormatter` instance works on its own deep copy of
+            the event dictionary, so multiple formatters can apply different
+            policies to the same `logging.LogRecord` without interfering with
+            each other.
+
+            .. versionadded:: 25.4.0
+
     Raises:
         TypeError: If both or neither *processor* and *processors* are passed.
 
@@ -1045,6 +1098,7 @@ class ProcessorFormatter(logging.Formatter):
        *processor* (singular) in favor of *processors* (plural). Removal is not
        planned.
     .. versionadded:: 23.3.0 *use_get_message*
+    .. versionadded:: 25.4.0 *forbidden_fields*
     """
 
     def __init__(
@@ -1057,6 +1111,7 @@ class ProcessorFormatter(logging.Formatter):
         logger: logging.Logger | None = None,
         pass_foreign_args: bool = False,
         use_get_message: bool = True,
+        forbidden_fields: Collection[str] | None = None,
         *args: Any,
         **kwargs: Any,
     ) -> None:
@@ -1085,6 +1140,9 @@ class ProcessorFormatter(logging.Formatter):
         self.logger = logger
         self.pass_foreign_args = pass_foreign_args
         self.use_get_message = use_get_message
+        self.forbidden_fields: frozenset[str] | None = (
+            None if forbidden_fields is None else frozenset(forbidden_fields)
+        )
 
     def format(self, record: logging.LogRecord) -> str:
         """
@@ -1092,10 +1150,26 @@ class ProcessorFormatter(logging.Formatter):
 
         *record* has been patched by `wrap_for_formatter` first though, so the
          type isn't quite right.
+
+        If *forbidden_fields* is set, the event dictionary is deep-copied and
+        redacted before it's passed to the *processors*.  This means that the
+        redaction filters happen first and subsequent processors only ever see
+        the redacted view -- ``record.msg`` included.
+
+        .. versionchanged:: 25.4.0
+           Each formatter works on an independent copy of the event and
+           supports *forbidden_fields*.
         """
         # Make a shallow copy of the record to let other handlers/formatters
-        # process the original one
+        # process the original one.  The event dictionary itself is copied
+        # below so that mutation of nested values can't leak into other
+        # formatters either.
         record = logging.makeLogRecord(record.__dict__)
+
+        # If the event was frozen on emission, merge the context variables
+        # from that snapshot rather than reading the current context here.
+        # The output side may run in a different thread or process.
+        frozen_cvs = record.__dict__.pop("_structlog_frozen_contextvars", None)
 
         logger = getattr(record, "_logger", _SENTINEL)
         meth_name = getattr(record, "_name", "__structlog_sentinel__")
@@ -1106,41 +1180,11 @@ class ProcessorFormatter(logging.Formatter):
             if self.logger is not None:
                 logger = self.logger
             meth_name = cast(str, record._name)  # type:ignore[attr-defined]
-
-            # We need to copy because it's possible that the same record gets
-            # processed by multiple logging formatters. LogRecord.getMessage
-            # would transform our dict into a str.
-            ed = cast(Dict[str, Any], record.msg).copy()
-            ed["_record"] = record
-            ed["_from_structlog"] = True
+            ed = self._extract_structlog_event(record)
         else:
             logger = self.logger
             meth_name = record.levelname.lower()
-            ed = {
-                "event": (
-                    record.getMessage()
-                    if self.use_get_message
-                    else str(record.msg)
-                ),
-                "_record": record,
-                "_from_structlog": False,
-            }
-
-            if self.pass_foreign_args:
-                ed["positional_args"] = record.args
-
-            record.args = ()
-
-            # Add stack-related attributes to the event dict
-            if record.exc_info:
-                ed["exc_info"] = record.exc_info
-            if record.stack_info:
-                ed["stack_info"] = record.stack_info
-
-            # Non-structlog allows to run through a chain to prepare it for the
-            # final processor (e.g. adding timestamps and log levels).
-            for proc in self.foreign_pre_chain or ():
-                ed = cast(EventDict, proc(logger, meth_name, ed))
+            ed = self._extract_foreign_event(record, logger, meth_name)
 
         # If required, unset stack-related attributes on the record copy so
         # that the base implementation doesn't append stacktraces to the
@@ -1151,8 +1195,19 @@ class ProcessorFormatter(logging.Formatter):
         if not self.keep_stack_info:
             record.stack_info = None
 
-        for p in self.processors:
-            ed = p(logger, meth_name, cast(EventDict, ed))
+        if frozen_cvs is not None:
+            # The event was frozen on emission: let ``merge_contextvars`` use
+            # the snapshot-time context instead of whatever is current on the
+            # output side (another thread, another process, or simply later).
+            _snapshot.push_frozen_contextvars(frozen_cvs)
+            try:
+                for p in self.processors:
+                    ed = p(logger, meth_name, cast(EventDict, ed))
+            finally:
+                _snapshot.pop_frozen_contextvars()
+        else:
+            for p in self.processors:
+                ed = p(logger, meth_name, cast(EventDict, ed))
 
         if not isinstance(ed, str):
             warnings.warn(
@@ -1168,6 +1223,84 @@ class ProcessorFormatter(logging.Formatter):
 
         return super().format(record)
 
+    def _extract_structlog_event(self, record: logging.LogRecord) -> EventDict:
+        """
+        Build this formatter's event dict out of a structlog ``LogRecord``.
+
+        The result is always an independent copy; when *forbidden_fields* is
+        set, it's redacted and the redacted view is also made visible through
+        ``record.msg``.
+        """
+        # We need to copy because it's possible that the same record gets
+        # processed by multiple logging formatters. LogRecord.getMessage
+        # would transform our dict into a str.
+        source = cast("Dict[str, Any]", record.msg)
+        if self.forbidden_fields is not None:
+            # Independent, deep copy with this formatter's policy applied.
+            # Tolerant mode: processors may have added opaque objects after
+            # the event was frozen.
+            redacted = _snapshot.redact_event_dict(
+                source, self.forbidden_fields
+            )
+            # Make the redacted view visible through ``_record.msg`` too, so
+            # processors can't fish the original values back out.
+            record.msg = redacted
+            # The processors get their own top-level dict that's detached from
+            # the record so that adding metadata can't leak into the visible
+            # ``_record.msg``.
+            ed: EventDict = dict(redacted)
+        elif _snapshot.is_enabled():
+            # Independent, deep copy so that processors of one formatter can't
+            # change what the next formatter sees.
+            ed = _snapshot.copy_event_dict(source)
+        else:
+            ed = source.copy()
+
+        ed["_record"] = record
+        ed["_from_structlog"] = True
+
+        return ed
+
+    def _extract_foreign_event(
+        self,
+        record: logging.LogRecord,
+        logger: logging.Logger | None,
+        meth_name: str,
+    ) -> EventDict:
+        """
+        Build this formatter's event dict out of a non-structlog ``LogRecord``.
+        """
+        ed: EventDict = {
+            "event": (
+                record.getMessage()
+                if self.use_get_message
+                else str(record.msg)
+            ),
+            "_record": record,
+            "_from_structlog": False,
+        }
+
+        if self.pass_foreign_args:
+            ed["positional_args"] = record.args
+
+        record.args = ()
+
+        # Add stack-related attributes to the event dict
+        if record.exc_info:
+            ed["exc_info"] = record.exc_info
+        if record.stack_info:
+            ed["stack_info"] = record.stack_info
+
+        # Non-structlog allows to run through a chain to prepare it for the
+        # final processor (e.g. adding timestamps and log levels).
+        for proc in self.foreign_pre_chain or ():
+            ed = cast(EventDict, proc(logger, meth_name, ed))
+
+        if self.forbidden_fields is not None:
+            ed = _snapshot.redact_event_dict(ed, self.forbidden_fields)
+
+        return ed
+
     @staticmethod
     def wrap_for_formatter(
         logger: logging.Logger, name: str, event_dict: EventDict
@@ -1181,8 +1314,21 @@ class ProcessorFormatter(logging.Formatter):
         Use this static method as the renderer (in other words, final
         processor) if you want to use `ProcessorFormatter` in your `logging`
         configuration.
+
+        If the event was frozen (see :ref:`output-redaction`), the frozen
+        context variables are attached to the ``logging.LogRecord`` as
+        ``_structlog_frozen_contextvars`` so that `ProcessorFormatter` can
+        merge them instead of reading the current context on the output side.
+
+        .. versionchanged:: 25.4.0
+           Carry frozen context variables when snapshot mode is on.
         """
-        return (event_dict,), {"extra": {"_logger": logger, "_name": name}}
+        extra: dict[str, Any] = {"_logger": logger, "_name": name}
+        frozen_cvs = _snapshot.get_frozen_contextvars()
+        if frozen_cvs is not None:
+            extra["_structlog_frozen_contextvars"] = dict(frozen_cvs)
+
+        return (event_dict,), {"extra": extra}
 
     @staticmethod
     def remove_processors_meta(
@@ -1200,3 +1346,165 @@ class ProcessorFormatter(logging.Formatter):
         del event_dict["_from_structlog"]
 
         return event_dict
+
+
+def prepare_for_queue(record: logging.LogRecord) -> logging.LogRecord:
+    """
+    Copy *record* and replace its structlog payload by an independent snapshot.
+
+    This is the *prepare* step for use with the standard library's
+    `logging.handlers.QueueHandler` and `logging.handlers.QueueListener`.
+
+    Plain `logging.handlers.QueueHandler` renders ``record.msg`` into a string
+    before enqueuing it, which makes per-output redaction impossible.  This
+    function instead keeps the structured event dictionary intact but replaces
+    it with a complete, independent snapshot -- the same event that already
+    entered the processor chain.  Afterwards, mutating the bound context, the
+    caller's objects, or the event dictionary that was passed to the log
+    method can't change the queued entry, and the event survives a
+    *pickle* round-trip.
+
+    Use it as ``handler.prepare`` of a `logging.handlers.QueueHandler`
+    subclass, or pass it to `queue_handler_factory`::
+
+        handler = structlog.stdlib.queue_handler_factory(queue)
+
+    .. versionadded:: 25.4.0
+    """
+    record = copy(record)
+
+    if isinstance(record.msg, dict):
+        # Structured payload: keep it structured and isolate it from the
+        # original so that later mutations and handler ordering can't leak.
+        event_dict = _snapshot.copy_event_dict(record.msg)
+        # Tracebacks and exception objects aren't picklable.  If the event
+        # still carries the exception tuple (e.g. from `aexception`), render
+        # it to text *before* it leaves the process so that the queued record
+        # stays picklable.  The structure of the rest of the event is kept.
+        exc_info = event_dict.get("exc_info")
+        if exc_info and isinstance(exc_info, tuple):
+            event_dict["exception"] = _format_exc_info_text(exc_info)
+            del event_dict["exc_info"]
+
+        record.msg = event_dict
+        record.args = ()
+        # Reset a cached rendering; `getMessage()` would otherwise return a
+        # stale string (or `str(dict)`).
+        record.message = None  # type: ignore[assignment]
+    else:
+        # Foreign / already rendered entries: behave like the stdlib's
+        # QueueHandler and pre-render to make them picklable.
+        record.message = record.getMessage()
+        record.msg = record.message
+        record.args = ()
+
+    # The `LogRecord`-level exception and stack fields refer to unpicklable
+    # traceback objects, so they're dropped (like the stdlib's QueueHandler
+    # does).  For structured events the exception has already been rendered
+    # to text inside the event dictionary above.
+    record.exc_info = None
+    record.exc_text = None
+    record.stack_info = None
+
+    return record
+
+
+def _format_exc_info_text(exc_info: Any) -> str:
+    """
+    Render an exception tuple to text without needing a live exception.
+    """
+    exc_type, exc_value, exc_tb = exc_info
+
+    return "".join(
+        traceback.format_exception(exc_type, exc_value, exc_tb)
+    ).rstrip("\n")
+
+
+class QueueHandler(logging.handlers.QueueHandler):
+    """
+    A `logging.handlers.QueueHandler` that keeps structured events intact.
+
+    Unlike the standard library's implementation, it doesn't render the event
+    dictionary to a string in `prepare`.  The queue therefore transports the
+    structured event snapshot, which allows every output on the listener side
+    to apply its own redaction policy after the *pickle* round-trip.
+
+    When snapshot mode is on (see :ref:`output-redaction`), the event that was
+    frozen on emission is what gets queued; the listener can't observe later
+    changes to the bound context or to the caller's objects.
+
+    .. versionadded:: 25.4.0
+    """
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        return prepare_for_queue(record)
+
+
+def queue_handler_factory(queue: Any) -> QueueHandler:
+    """
+    Return a `QueueHandler` for *queue*.
+
+    Convenience factory to be used with
+    `logging.config.dictConfig`'s ``"()"`` key::
+
+        {
+            "class": "logging.handlers.QueueHandler",
+            "queue": queue,
+        }
+
+    becomes::
+
+        {"()": structlog.stdlib.queue_handler_factory, "queue": queue}
+
+    .. versionadded:: 25.4.0
+    """
+    return QueueHandler(queue)
+
+
+class QueueListener(logging.handlers.QueueListener):
+    """
+    A `logging.handlers.QueueListener` that doesn't mutate queued records.
+
+    Its base implementation passes each dequeued record to every handler in
+    turn.  That's fine for `ProcessorFormatter`, which works on its own copy,
+    but a handler without a formatter -- or a processor that mutates nested
+    values -- could affect what the next handler sees.  This subclass hands
+    every handler its own detached copy of the record so that outputs stay
+    fully isolated, regardless of the order in which they're called.
+
+    .. versionadded:: 25.4.0
+    """
+
+    def handle(self, record: logging.LogRecord) -> None:
+        record = self.prepare(record)
+        for handler in self.handlers:
+            if not self.respect_handler_level or (
+                record.levelno >= handler.level
+            ):
+                handler.handle(_copy_record_isolated(record))
+
+
+def queue_listener_factory(
+    queue: Any, *handlers: logging.Handler, **kwargs: Any
+) -> QueueListener:
+    """
+    Return a `QueueListener` for *queue* and *handlers*.
+
+    Accepts the same arguments as `logging.handlers.QueueListener`.
+
+    .. versionadded:: 25.4.0
+    """
+    return QueueListener(queue, *handlers, **kwargs)
+
+
+def _copy_record_isolated(
+    record: logging.LogRecord,
+) -> logging.LogRecord:
+    """
+    Return a copy of *record* whose message can be mutated independently.
+    """
+    rv = copy(record)
+    if isinstance(rv.msg, dict):
+        rv.msg = _snapshot.copy_event_dict(rv.msg)
+
+    return rv

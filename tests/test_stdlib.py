@@ -9,6 +9,8 @@ import json
 import logging
 import logging.config
 import os
+import pickle
+import queue
 import sys
 
 from io import StringIO
@@ -20,6 +22,8 @@ import pytest_asyncio
 
 from pretend import call_recorder, stub
 
+import structlog
+
 from structlog import (
     PrintLogger,
     ReturnLogger,
@@ -29,6 +33,7 @@ from structlog import (
 )
 from structlog._config import _CONFIG
 from structlog._log_levels import CRITICAL, NAME_TO_LEVEL, WARN
+from structlog._snapshot import REDACTED
 from structlog.dev import ConsoleRenderer
 from structlog.exceptions import DropEvent
 from structlog.processors import JSONRenderer, KeyValueRenderer
@@ -39,12 +44,17 @@ from structlog.stdlib import (
     LoggerFactory,
     PositionalArgumentsFormatter,
     ProcessorFormatter,
+    QueueHandler,
+    QueueListener,
     _FixedFindCallerLogger,
     add_log_level,
     add_log_level_number,
     add_logger_name,
     filter_by_level,
     get_logger,
+    prepare_for_queue,
+    queue_handler_factory,
+    queue_listener_factory,
     recreate_defaults,
     render_to_log_args_and_kwargs,
     render_to_log_kwargs,
@@ -1645,3 +1655,837 @@ def test_recreate_defaults(log_level):
         assert log_level == log.getEffectiveLevel()
     else:
         assert 1 == log.getEffectiveLevel()
+
+
+def _json_handler(sio, **formatter_kwargs):
+    handler = logging.StreamHandler(sio)
+    handler.setFormatter(
+        ProcessorFormatter(
+            processors=[
+                ProcessorFormatter.remove_processors_meta,
+                JSONRenderer(),
+            ],
+            **formatter_kwargs,
+        )
+    )
+
+    return handler
+
+
+def _snapshot_configure(processors=None):
+    configure(
+        processors=processors
+        or [
+            structlog.contextvars.merge_contextvars,
+            add_log_level,
+            ProcessorFormatter.wrap_for_formatter,
+        ],
+        wrapper_class=BoundLogger,
+        logger_factory=LoggerFactory(),
+        snapshot=True,
+    )
+
+
+@pytest.fixture(name="two_outputs")
+def _two_outputs():
+    """
+    Two logging handlers on the root logger: one with redaction for external
+    consumption and one without.
+    """
+    internal_sio = StringIO()
+    external_sio = StringIO()
+    internal = _json_handler(internal_sio)
+    external = _json_handler(external_sio, forbidden_fields={"password"})
+    root = logging.getLogger()
+    root.handlers = [internal, external]
+    root.setLevel(logging.DEBUG)
+
+    yield internal_sio, external_sio
+
+    logging.basicConfig(force=True)
+
+
+class TestProcessorFormatterRedaction:
+    """
+    Per-output redaction and event isolation in `ProcessorFormatter`.
+    """
+
+    def test_redacts_nested_fields_for_one_output_only(self, two_outputs):
+        """
+        Only the output with *forbidden_fields* gets redacted values; the
+        other one sees the original data.
+        """
+        internal_sio, external_sio = two_outputs
+        _snapshot_configure()
+
+        structlog.get_logger().info(
+            "login",
+            user={"name": "alice", "password": "hunter2"},
+        )
+
+        internal = json.loads(internal_sio.getvalue())
+        external = json.loads(external_sio.getvalue())
+
+        assert "hunter2" == internal["user"]["password"]
+        assert REDACTED == external["user"]["password"]
+        assert "alice" == external["user"]["name"]
+
+    def test_redacts_event_key(self):
+        """
+        The ``event`` key is treated like any other field.
+        """
+        sio = StringIO()
+        root = logging.getLogger()
+        root.handlers = [_json_handler(sio, forbidden_fields={"event"})]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        structlog.get_logger().info("a secret event")
+
+        assert REDACTED == json.loads(sio.getvalue())["event"]
+
+    def test_redacts_lists_and_tuples(self, secret_data):
+        """
+        Forbidden keys are redacted inside lists and tuples at any depth.
+        """
+        sio = StringIO()
+        root = logging.getLogger()
+        root.handlers = [
+            _json_handler(
+                sio, forbidden_fields={"password", "token", "api_key"}
+            )
+        ]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        structlog.get_logger().info("ev", data=secret_data)
+
+        ed = json.loads(sio.getvalue())["data"]
+
+        assert REDACTED == ed["password"]
+        assert REDACTED == ed["profile"]["token"]
+        assert [REDACTED, REDACTED] == [a["api_key"] for a in ed["accounts"]]
+        assert REDACTED == ed["credentials"][0]["password"]
+        assert "public" == ed["credentials"][1]
+        assert "alice" == ed["user"]
+
+    def test_no_substring_matching(self):
+        """
+        Only exact key matches are redacted; strings are not searched.
+        """
+        sio = StringIO()
+        root = logging.getLogger()
+        root.handlers = [_json_handler(sio, forbidden_fields={"password"})]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        structlog.get_logger().info(
+            "ev",
+            note="my password is hunter2",
+            password_hash="not-a-password",
+        )
+
+        ed = json.loads(sio.getvalue())
+
+        assert "my password is hunter2" == ed["note"]
+        assert "not-a-password" == ed["password_hash"]
+
+    def test_record_msg_is_redacted(self):
+        """
+        The visible ``_record.msg`` is the same redacted view; processors
+        can't fish the original value back out through it.
+        """
+        seen = {}
+
+        def inspect_record(logger, name, event_dict):
+            seen["record_msg"] = event_dict["_record"].msg
+
+            return event_dict
+
+        sio = StringIO()
+        root = logging.getLogger()
+        handler = logging.StreamHandler(sio)
+        handler.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    inspect_record,
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ],
+                forbidden_fields={"password"},
+            )
+        )
+        root.handlers = [handler]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        structlog.get_logger().info("ev", auth={"password": "hunter2"})
+
+        assert REDACTED == seen["record_msg"]["auth"]["password"]
+
+    def test_processors_only_see_redacted_values(self):
+        """
+        A formatter's later processors only receive this output's redacted
+        fields -- not the original values.
+        """
+        seen = []
+
+        def capture(logger, name, event_dict):
+            seen.append(event_dict["auth"]["password"])
+
+            return event_dict
+
+        sio = StringIO()
+        root = logging.getLogger()
+        handler = logging.StreamHandler(sio)
+        handler.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    capture,
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ],
+                forbidden_fields={"password"},
+            )
+        )
+        root.handlers = [handler]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        structlog.get_logger().info("ev", auth={"password": "hunter2"})
+
+        assert [REDACTED] == seen
+
+    def test_mutation_in_one_output_does_not_leak(self, two_outputs):
+        """
+        A processor that mutates nested values in one output can't change
+        what another output sees.
+        """
+        internal_sio, external_sio = two_outputs
+
+        def mutate(logger, name, event_dict):
+            event_dict["auth"]["user"] = "MUTATED"
+
+            return event_dict
+
+        # Replace the internal handler with one that mutates.
+        sio = StringIO()
+        root = logging.getLogger()
+        root.handlers = [
+            logging.StreamHandler(sio),
+            _json_handler(external_sio, forbidden_fields={"password"}),
+        ]
+        root.handlers[0].setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    mutate,
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ]
+            )
+        )
+        _snapshot_configure()
+
+        structlog.get_logger().info(
+            "ev", auth={"user": "alice", "password": "hunter2"}
+        )
+
+        assert "MUTATED" == json.loads(sio.getvalue())["auth"]["user"]
+        assert "alice" == json.loads(external_sio.getvalue())["auth"]["user"]
+
+    def test_mutation_isolated_without_forbidden_fields(self):
+        """
+        In snapshot mode, even two formatters without *forbidden_fields* get
+        independent copies, so a nested mutation in one can't leak into the
+        other.
+        """
+        structlog.configure(
+            processors=[ProcessorFormatter.wrap_for_formatter],
+            wrapper_class=BoundLogger,
+            logger_factory=LoggerFactory(),
+            snapshot=True,
+        )
+
+        def mutate(logger, name, event_dict):
+            event_dict["auth"]["user"] = "MUTATED"
+
+            return event_dict
+
+        mutating_sio = StringIO()
+        plain_sio = StringIO()
+        mutating = logging.StreamHandler(mutating_sio)
+        mutating.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    mutate,
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ]
+            )
+        )
+        plain = logging.StreamHandler(plain_sio)
+        plain.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ]
+            )
+        )
+        root = logging.getLogger()
+        root.handlers = [mutating, plain]
+        root.setLevel(logging.DEBUG)
+
+        structlog.get_logger().info(
+            "ev", auth={"user": "alice", "password": "hunter2"}
+        )
+
+        assert "MUTATED" == json.loads(mutating_sio.getvalue())["auth"]["user"]
+        assert "alice" == json.loads(plain_sio.getvalue())["auth"]["user"]
+
+    def test_exception_in_one_output_does_not_affect_other(self):
+        """
+        A processor that raises in one output doesn't change what other
+        outputs see and doesn't poison later log entries.
+        """
+        good_sio = StringIO()
+        root = logging.getLogger()
+        boom = logging.StreamHandler(StringIO())
+        boom.setFormatter(ProcessorFormatter(processors=[_raiser]))
+        root.handlers = [boom, _json_handler(good_sio)]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        log = structlog.get_logger().bind(auth={"user": "alice"})
+
+        log.info("first")
+        log.info("second")
+
+        lines = good_sio.getvalue().strip().splitlines()
+
+        assert 2 == len(lines)
+        assert "alice" == json.loads(lines[0])["auth"]["user"]
+        assert "alice" == json.loads(lines[1])["auth"]["user"]
+
+    def test_output_order_is_irrelevant(self, secret_data):
+        """
+        Swapping the order of the outputs produces the same per-output data.
+        """
+        redacted_first = StringIO()
+        plain_second = StringIO()
+
+        def run(redacted_sio, plain_sio):
+            root = logging.getLogger()
+            root.handlers = [
+                _json_handler(redacted_sio, forbidden_fields={"password"}),
+                _json_handler(plain_sio),
+            ]
+            root.setLevel(logging.DEBUG)
+            _snapshot_configure()
+            structlog.get_logger().info("ev", data=secret_data)
+
+        run(redacted_first, plain_second)
+        out_redacted_1 = json.loads(redacted_first.getvalue())
+        out_plain_1 = json.loads(plain_second.getvalue())
+
+        plain_first = StringIO()
+        redacted_second = StringIO()
+        run(redacted_second, plain_first)
+
+        assert out_redacted_1 == json.loads(redacted_second.getvalue())
+        assert out_plain_1 == json.loads(plain_first.getvalue())
+        assert "topsecret" == out_plain_1["data"]["password"]
+        assert REDACTED == out_redacted_1["data"]["password"]
+
+    def test_caller_object_untouched(self, two_outputs):
+        """
+        Redaction works on copies; the caller's objects are never mutated.
+        """
+        _, _ = two_outputs
+        _snapshot_configure()
+        payload = {"password": "hunter2", "nested": {"user": "alice"}}
+
+        structlog.get_logger().info("ev", payload=payload)
+
+        assert {"password": "hunter2", "nested": {"user": "alice"}} == payload
+
+    def test_foreign_records_are_redacted(self):
+        """
+        Redaction also applies to plain ``logging`` entries.
+        """
+        sio = StringIO()
+        root = logging.getLogger()
+        handler = logging.StreamHandler(sio)
+        handler.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ],
+                foreign_pre_chain=[ExtraAdder()],
+                forbidden_fields={"password"},
+            )
+        )
+        root.handlers = [handler]
+        root.setLevel(logging.DEBUG)
+
+        logging.getLogger().info("foreign", extra={"password": "hunter2"})
+
+        ed = json.loads(sio.getvalue())
+
+        assert REDACTED == ed["password"]
+        assert "foreign" == ed["event"]
+
+    def test_default_unchanged(self):
+        """
+        Without *forbidden_fields* and without snapshot mode, the behavior
+        is unchanged: nested values are still shared by reference.
+        """
+        seen = {}
+
+        def capture(logger, name, event_dict):
+            seen["ed"] = event_dict["auth"]
+
+            return event_dict
+
+        sio = StringIO()
+        root = logging.getLogger()
+        handler = logging.StreamHandler(sio)
+        handler.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    capture,
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ]
+            )
+        )
+        root.handlers = [handler]
+        root.setLevel(logging.DEBUG)
+        configure(
+            processors=[ProcessorFormatter.wrap_for_formatter],
+            wrapper_class=BoundLogger,
+            logger_factory=LoggerFactory(),
+        )
+        auth = {"password": "hunter2"}
+        structlog.get_logger().info("ev", auth=auth)
+
+        assert "hunter2" == seen["ed"]["password"]
+        assert "hunter2" == json.loads(sio.getvalue())["auth"]["password"]
+
+    def test_redaction_without_snapshot_mode(self):
+        """
+        ``forbidden_fields`` works independently of global snapshot mode.
+        """
+        sio = StringIO()
+        root = logging.getLogger()
+        root.handlers = [_json_handler(sio, forbidden_fields={"password"})]
+        root.setLevel(logging.DEBUG)
+        configure(
+            processors=[
+                add_log_level,
+                ProcessorFormatter.wrap_for_formatter,
+            ],
+            wrapper_class=BoundLogger,
+            logger_factory=LoggerFactory(),
+        )
+
+        structlog.get_logger().info("ev", auth={"password": "hunter2"})
+
+        assert REDACTED == json.loads(sio.getvalue())["auth"]["password"]
+        assert False is structlog.get_config()["snapshot"]
+
+
+def _raiser(logger, name, event_dict):
+    raise RuntimeError("processor exploded")
+
+
+class TestQueueIntegration:
+    """
+    `QueueHandler` / `QueueListener` keep the structured snapshot intact so
+    that per-output redaction still works after deferred, threaded, and
+    pickled delivery.
+    """
+
+    def test_prepare_keeps_dict(self):
+        """
+        ``prepare_for_queue`` doesn't render the event dict to a string.
+        """
+        record = logging.LogRecord(
+            "n", logging.INFO, "f", 1, {"event": "ev"}, (), None
+        )
+
+        prepared = prepare_for_queue(record)
+
+        assert {"event": "ev"} == prepared.msg
+        assert prepared is not record
+
+    def test_frozen_contextvars_survive_queue_and_pickle(self):
+        """
+        Context variables frozen at emission are used on the output side, even
+        after a queue and a pickle round-trip in a cleared context.
+        """
+        from structlog.contextvars import (
+            bind_contextvars,
+            clear_contextvars,
+            merge_contextvars,
+        )
+
+        q = queue.Queue()
+        root = logging.getLogger()
+        root.handlers = [QueueHandler(q)]
+        root.setLevel(logging.DEBUG)
+        configure(
+            processors=[
+                merge_contextvars,
+                ProcessorFormatter.wrap_for_formatter,
+            ],
+            wrapper_class=BoundLogger,
+            logger_factory=LoggerFactory(),
+            snapshot=True,
+        )
+
+        bind_contextvars(req={"id": 1})
+        structlog.get_logger().info("ev")
+        clear_contextvars()
+
+        record = pickle.loads(pickle.dumps(q.get_nowait()))
+
+        sio = StringIO()
+        handler = _json_handler(sio)
+        # Prepend merge_contextvars so the formatter honours the snapshot.
+        handler.setFormatter(
+            ProcessorFormatter(
+                processors=[
+                    merge_contextvars,
+                    ProcessorFormatter.remove_processors_meta,
+                    JSONRenderer(),
+                ]
+            )
+        )
+        handler.handle(record)
+
+        assert {"id": 1} == json.loads(sio.getvalue())["req"]
+
+    def test_prepare_copy_is_independent(self):
+        """
+        The prepared record's payload is a deep copy.
+        """
+        ed = {"event": "ev", "nested": {"a": 1}}
+        record = logging.LogRecord("n", logging.INFO, "f", 1, ed, (), None)
+
+        prepared = prepare_for_queue(record)
+        ed["nested"]["a"] = 2
+
+        assert {"a": 1} == prepared.msg["nested"]
+
+    def test_prepare_foreign_string(self):
+        """
+        Foreign string entries are rendered like the stdlib does.
+        """
+        record = logging.LogRecord(
+            "n", logging.INFO, "f", 1, "hi %s", ("there",), None
+        )
+
+        prepared = prepare_for_queue(record)
+
+        assert "hi there" == prepared.msg
+        assert "hi there" == prepared.message
+
+    def test_pickle_roundtrip(self):
+        """
+        A queued snapshot survives pickling with its structure intact.
+        """
+        record = logging.LogRecord(
+            "n",
+            logging.INFO,
+            "f",
+            1,
+            {"event": "ev", "nested": {"password": "hunter2"}},
+            (),
+            None,
+        )
+
+        restored = pickle.loads(pickle.dumps(prepare_for_queue(record)))
+
+        assert {"event": "ev", "nested": {"password": "hunter2"}} == (
+            restored.msg
+        )
+
+    def test_pickle_roundtrip_with_exception(self):
+        """
+        An event that still carries ``exc_info`` is rendered to text so that
+        the queued record stays picklable.
+        """
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            exc_info = sys.exc_info()
+
+        record = logging.LogRecord(
+            "n",
+            logging.ERROR,
+            "f",
+            1,
+            {"event": "ev", "exc_info": exc_info},
+            (),
+            None,
+        )
+
+        prepared = prepare_for_queue(record)
+        restored = pickle.loads(pickle.dumps(prepared))
+
+        assert "exc_info" not in restored.msg
+        assert "ValueError: boom" in restored.msg["exception"]
+        assert "ev" == restored.msg["event"]
+
+    def test_end_to_end_redaction_per_output(self):
+        """
+        Two listeners' outputs apply independent policies after the queue.
+        """
+        q = queue.Queue()
+        root = logging.getLogger()
+        root.handlers = [QueueHandler(q)]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        internal_sio = StringIO()
+        external_sio = StringIO()
+        listener = QueueListener(
+            q,
+            _json_handler(internal_sio),
+            _json_handler(external_sio, forbidden_fields={"password"}),
+        )
+        listener.start()
+        try:
+            payload = {"user": "alice", "password": "hunter2"}
+            log = structlog.get_logger().bind(payload=payload)
+            log.info("login")
+            # Mutating after the call must not reach the listener.
+            payload["password"] = "changed"
+        finally:
+            listener.stop()
+
+        internal = json.loads(internal_sio.getvalue())
+        external = json.loads(external_sio.getvalue())
+
+        assert "hunter2" == internal["payload"]["password"]
+        assert REDACTED == external["payload"]["password"]
+
+    def test_interleaved_queue_entries(self):
+        """
+        Multiple events with different nested data stay independent through
+        the queue.
+        """
+        q = queue.Queue()
+        root = logging.getLogger()
+        root.handlers = [QueueHandler(q)]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        results = []
+
+        class Collect(logging.Handler):
+            def emit(self, record):
+                results.append(record.msg)
+
+        listener = QueueListener(q, Collect())
+        listener.start()
+        try:
+            log = structlog.get_logger()
+            for i in range(5):
+                log.info("ev", i=i, nested={"i": i})
+        finally:
+            listener.stop()
+
+        assert [{"i": i} for i in range(5)] == [r["nested"] for r in results]
+
+    def test_concurrent_producers_keep_policies(self):
+        """
+        With concurrent producers and a queue, every event still lands in both
+        outputs with the right (per-output) redaction and matching data.
+        """
+        import threading
+
+        q = queue.Queue()
+        root = logging.getLogger()
+        root.handlers = [QueueHandler(q)]
+        root.setLevel(logging.DEBUG)
+        _snapshot_configure()
+
+        internal_sio = StringIO()
+        external_sio = StringIO()
+        listener = QueueListener(
+            q,
+            _json_handler(internal_sio),
+            _json_handler(external_sio, forbidden_fields={"password"}),
+        )
+        listener.start()
+
+        def work(worker_id):
+            log = structlog.get_logger().bind(worker=worker_id)
+            for j in range(25):
+                log.info("ev", j=j, secret={"password": f"p{worker_id}-{j}"})
+
+        try:
+            threads = [
+                threading.Thread(target=work, args=(i,)) for i in range(4)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            listener.stop()
+
+        internal = [
+            json.loads(line)
+            for line in internal_sio.getvalue().strip().splitlines()
+        ]
+        external = [
+            json.loads(line)
+            for line in external_sio.getvalue().strip().splitlines()
+        ]
+
+        assert 100 == len(internal) == len(external)
+        assert all(e["secret"]["password"] == REDACTED for e in external)
+        assert all(e["secret"]["password"] != REDACTED for e in internal)
+        # Both outputs saw the same set of events.
+        assert sorted((e["worker"], e["j"]) for e in internal) == sorted(
+            (e["worker"], e["j"]) for e in external
+        )
+
+    def test_queue_listener_isolates_handlers(self):
+        """
+        The listener gives every handler its own copy, so one handler's
+        mutation can't affect the next one.
+        """
+        q = queue.Queue()
+        seen = []
+
+        class Mutator(logging.Handler):
+            def emit(self, record):
+                record.msg["nested"]["a"] = "MUTATED"
+                seen.append("mutator")
+
+        class Observer(logging.Handler):
+            def emit(self, record):
+                seen.append(record.msg["nested"]["a"])
+
+        listener = QueueListener(q, Mutator(), Observer())
+        q.put(
+            logging.makeLogRecord(
+                {
+                    "msg": {"event": "ev", "nested": {"a": 1}},
+                    "levelno": logging.INFO,
+                    "levelname": "INFO",
+                }
+            )
+        )
+        listener.start()
+        listener.stop()
+
+        assert ["mutator", 1] == seen
+
+    def test_factories(self):
+        """
+        The factory helpers build the adapters.
+        """
+        q = queue.Queue()
+        handler = queue_handler_factory(q)
+        handler2 = logging.StreamHandler(StringIO())
+        listener = queue_listener_factory(
+            q, handler2, respect_handler_level=True
+        )
+
+        assert isinstance(handler, QueueHandler)
+        assert isinstance(listener, QueueListener)
+        assert (handler2,) == listener.handlers
+        assert listener.respect_handler_level is True
+
+
+class TestStdlibAsyncSnapshot:
+    """
+    The standard library `BoundLogger`'s async methods freeze the merged event
+    before they yield control to the executor.
+    """
+
+    async def test_ainfo_freezes_before_yield(self, cl):
+        """
+        Context variables and nested values rebound after the call started
+        don't reach the queued log.
+        """
+        import asyncio
+
+        from structlog.contextvars import (
+            bind_contextvars,
+            clear_contextvars,
+            merge_contextvars,
+        )
+
+        configure(
+            processors=[merge_contextvars],
+            snapshot=True,
+        )
+        bl = BoundLogger(cl, [merge_contextvars], {})
+
+        bind_contextvars(req={"id": 1})
+        nested = {"a": 1}
+        try:
+            task = asyncio.ensure_future(bl.ainfo("async", nested=nested))
+            await asyncio.sleep(0)
+            bind_contextvars(req={"id": 2})
+            nested["a"] = 2
+            clear_contextvars()
+            await task
+        finally:
+            clear_contextvars()
+
+        assert {"req": {"id": 1}, "nested": {"a": 1}, "event": "async"} == (
+            cl.calls[0].kwargs
+        )
+
+    async def test_ainfo_cycle_raises_before_yield(self, cl):
+        """
+        An unsupported event raises before the executor is scheduled.
+        """
+        configure(snapshot=True)
+        bl = BoundLogger(cl, [], {})
+        cyclic = {}
+        cyclic["self"] = cyclic
+
+        with pytest.raises(ValueError, match="[Cc]yclic"):
+            await bl.ainfo("async", cyclic=cyclic)
+
+        assert [] == cl.calls
+
+    async def test_async_bound_logger_freezes_before_yield(self, cl):
+        """
+        The deprecated `AsyncBoundLogger` freezes before it yields too.
+        """
+        import asyncio
+
+        from structlog.contextvars import (
+            bind_contextvars,
+            clear_contextvars,
+            merge_contextvars,
+        )
+
+        configure(snapshot=True)
+        abl = AsyncBoundLogger(cl, context={}, processors=[merge_contextvars])
+
+        bind_contextvars(req={"id": 1})
+        nested = {"a": 1}
+        try:
+            task = asyncio.ensure_future(abl.info("async", nested=nested))
+            await asyncio.sleep(0)
+            bind_contextvars(req={"id": 2})
+            nested["a"] = 2
+            clear_contextvars()
+            await task
+        finally:
+            clear_contextvars()
+
+        assert {"req": {"id": 1}, "nested": {"a": 1}, "event": "async"} == (
+            cl.calls[0].kwargs
+        )
